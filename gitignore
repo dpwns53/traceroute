@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# IP 위치 조회 캐시, 저장한 측정 결과(내 위치가 들어있음)는 올리지 않기
+geo_cache.json
+trace_*.json
+*.csv
