@@ -176,6 +176,8 @@ class HopResult:
     stats: HopStats = field(default_factory=HopStats)
     ips: List[str] = field(default_factory=list)    # 응답한 IP. 경로가 갈라지면 여러 개일 수 있음
     reached: bool = False                           # 목적지 도착했는지
+    blocked: bool = False                           # 중간 라우터가 Destination Unreachable을 보내서 더 못 가는 경우
+    dest_ip: Optional[str] = None                   # 목적지 IP (도착 판정에 씀)
 
     def add_probe(self, p: ProbeResult):
         self.probes.append(p)
@@ -183,8 +185,14 @@ class HopResult:
         if p.reply:
             if p.reply.src_ip not in self.ips:
                 self.ips.append(p.reply.src_ip)
-            if p.reply.icmp_type in (ICMP_ECHO_REPLY, ICMP_DEST_UNREACHABLE):
+            if p.reply.icmp_type == ICMP_ECHO_REPLY:
                 self.reached = True
+            elif p.reply.icmp_type == ICMP_DEST_UNREACHABLE:
+                # 목적지가 직접 보낸 것만 도착으로 침. 중간 라우터가 보낸 거면 경로가 막힌 거라 도착 아님
+                if self.dest_ip is not None and p.reply.src_ip == self.dest_ip:
+                    self.reached = True
+                else:
+                    self.blocked = True
 
     @property
     def ip(self) -> Optional[str]:
@@ -259,7 +267,8 @@ class Tracer:
             self.dest_ip = socket.gethostbyname(self.host)      # 도메인을 IP로 (DNS)
         except socket.gaierror:
             raise ValueError(f"'{self.host}' 주소를 찾을 수 없습니다. 도메인(google.com)이나 IPv4 주소(8.8.8.8)를 입력하세요.")
-        self.timeout = timeout
+        self.timeout = clamp_timeout(timeout)
+        self._lock = threading.Lock()       # 한 소켓을 두 스레드가 동시에 쓰면 응답이 섞여서
         self.sock = (sock_factory or _open_raw_socket)()
         # 윈도우는 내 인터페이스 IP에 bind해야 응답을 받을 수 있음
         local = local_ip or _local_ip_for(self.dest_ip)
@@ -273,6 +282,10 @@ class Tracer:
         self.sock.close()
 
     def probe(self, ttl: int, seq: int) -> ProbeResult:
+        with self._lock:
+            return self._probe(ttl, seq)
+
+    def _probe(self, ttl: int, seq: int) -> ProbeResult:
         # 해당 TTL로 Echo Request 하나 보내고, 내 패킷에 대한 응답이 올 때까지(최대 timeout) 기다림
         self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
         pkt = build_echo_request(seq, self.payload)
@@ -308,6 +321,18 @@ class Tracer:
         return result
 
 
+MAX_PROBES = 9          # seq = ttl*10 + 몇번째 패킷 이라서 한 자리(0~9)까지만 됨
+MIN_TIMEOUT, MAX_TIMEOUT = 0.2, 10.0
+
+
+def clamp_probes(n) -> int:
+    return max(1, min(int(n), MAX_PROBES))
+
+
+def clamp_timeout(t) -> float:
+    return max(MIN_TIMEOUT, min(float(t), MAX_TIMEOUT))
+
+
 def trace_path(tracer: Tracer,
                on_hop: Callable[[HopResult], None],
                on_probe: Optional[Callable[[int, int], None]] = None,
@@ -320,12 +345,14 @@ def trace_path(tracer: Tracer,
     # on_probe: 패킷 보내기 직전에 호출 (ttl, 몇번째 패킷)
     # on_probe_done: 패킷 결과 나올 때마다 호출
     # max_silent: 이만큼 연속으로 전부 무응답이면 그만둠
+    probes = clamp_probes(probes)
+    max_hops = max(1, min(int(max_hops), 255))
     hops: List[HopResult] = []
     silent = 0
     for ttl in range(1, max_hops + 1):
         if stop_event is not None and stop_event.is_set():
             break
-        hop = HopResult(ttl=ttl)
+        hop = HopResult(ttl=ttl, dest_ip=tracer.dest_ip)
         for p in range(probes):
             if stop_event is not None and stop_event.is_set():
                 break
@@ -339,7 +366,7 @@ def trace_path(tracer: Tracer,
             break
         hops.append(hop)
         on_hop(hop)
-        if hop.reached:
+        if hop.reached or hop.blocked:      # blocked: 이 뒤로는 어차피 못 가니까 그만둠
             break
         silent = silent + 1 if hop.ip is None else 0
         if silent >= max_silent:
@@ -395,7 +422,7 @@ def hops_to_dict(host: str, dest_ip: str, hops: List[HopResult], extra: Optional
 def hops_from_dict(d: dict) -> List[HopResult]:
     hops = []
     for hd in d["hops"]:
-        hop = HopResult(ttl=hd["ttl"])
+        hop = HopResult(ttl=hd["ttl"], dest_ip=d.get("dest_ip"))
         for pd in hd["probes"]:
             recv = bytes.fromhex(pd["recv"]) if pd["recv"] else None
             hop.add_probe(ProbeResult(ttl=hd["ttl"], seq=pd["seq"], sent=bytes.fromhex(pd["sent"]),

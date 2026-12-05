@@ -186,6 +186,90 @@ class HostTests(unittest.TestCase):
             tc.Tracer("no-such-host.invalid", sock_factory=lambda: FakeSock([]))
 
 
+class UnreachSock(FakeSock):
+    """지정한 TTL에서 Destination Unreachable(type 3)을 src 주소로 돌려주는 가짜 네트워크"""
+
+    def __init__(self, routers, unreach_ttl, unreach_src, **kw):
+        super().__init__(routers, **kw)
+        self.unreach_ttl, self.unreach_src = unreach_ttl, unreach_src
+
+    def sendto(self, pkt, addr):
+        if self.ttl == self.unreach_ttl:
+            self.sent.append((self.ttl, pkt))
+            inner = ip_header("10.0.0.2", ttl=1, total_len=20 + len(pkt)) + pkt[:8]
+            self.queue.append(ip_header(self.unreach_src) + icmp_msg(3, 1, b"\0\0\0\0", inner))
+            return
+        super().sendto(pkt, addr)
+
+
+class FeedbackFixTests(unittest.TestCase):
+    """조원 피드백 4가지 확인용"""
+
+    def test_unreachable_from_router_is_not_arrival(self):
+        # 3번째 hop 라우터가 Destination Unreachable을 보냄 -> 도착 아님, 거기서 멈춤
+        s = UnreachSock(["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"], unreach_ttl=3, unreach_src="3.3.3.3")
+        hops = tc.trace_path(make_tracer(s), on_hop=lambda h: None, probes=1)
+        self.assertEqual([h.ip for h in hops], ["1.1.1.1", "2.2.2.2", "3.3.3.3"])
+        self.assertFalse(hops[-1].reached)
+        self.assertTrue(hops[-1].blocked)
+
+    def test_unreachable_from_destination_is_arrival(self):
+        s = UnreachSock([], unreach_ttl=1, unreach_src="9.9.9.9")
+        hops = tc.trace_path(make_tracer(s), on_hop=lambda h: None, probes=1)
+        self.assertTrue(hops[-1].reached)
+        self.assertFalse(hops[-1].blocked)
+
+    def test_reloaded_session_keeps_unreachable_rule(self):
+        s = UnreachSock(["1.1.1.1", "2.2.2.2"], unreach_ttl=2, unreach_src="2.2.2.2")
+        hops = tc.trace_path(make_tracer(s), on_hop=lambda h: None, probes=1)
+        d = tc.hops_to_dict("9.9.9.9", "9.9.9.9", hops)
+        back = tc.hops_from_dict(d)
+        self.assertTrue(back[-1].blocked)
+        self.assertFalse(back[-1].reached)
+
+    def test_probe_count_clamped_so_seq_stays_unique(self):
+        s = FakeSock(["1.1.1.1"])
+        hops = tc.trace_path(make_tracer(s), on_hop=lambda h: None, probes=15)
+        seqs = [p.seq for h in hops for p in h.probes]
+        self.assertEqual(len(seqs), len(set(seqs)))             # 겹치는 seq 없음
+        self.assertTrue(all(len(h.probes) == tc.MAX_PROBES for h in hops))
+        for h in hops:                                          # seq 로 hop 번호가 그대로 복원됨
+            self.assertTrue(all(p.seq // 10 == h.ttl for p in h.probes))
+        self.assertEqual(tc.clamp_probes(0), 1)
+        self.assertEqual(tc.clamp_probes(-5), 1)
+
+    def test_timeout_clamped(self):
+        self.assertEqual(tc.clamp_timeout(0), tc.MIN_TIMEOUT)
+        self.assertEqual(tc.clamp_timeout(999), tc.MAX_TIMEOUT)
+        self.assertEqual(tc.clamp_timeout(1.5), 1.5)
+        t = tc.Tracer("9.9.9.9", timeout=-3, sock_factory=lambda: FakeSock([]), local_ip="127.0.0.1")
+        self.assertEqual(t.timeout, tc.MIN_TIMEOUT)
+
+    def test_probe_is_serialized_between_threads(self):
+        # 두 스레드가 같은 소켓으로 동시에 probe 해도 TTL/응답이 섞이지 않아야 함
+        s = FakeSock(["1.1.1.1", "2.2.2.2", "3.3.3.3"])
+        t = make_tracer(s, timeout=0.2)
+        out = {}
+
+        def work(ttl):
+            out[ttl] = [t.probe(ttl, seq=ttl * 10 + i).reply.src_ip for i in range(20)]
+        th = [threading.Thread(target=work, args=(k,)) for k in (1, 2, 3)]
+        [x.start() for x in th]; [x.join() for x in th]
+        self.assertEqual({k: set(v) for k, v in out.items()},
+                         {1: {"1.1.1.1"}, 2: {"2.2.2.2"}, 3: {"3.3.3.3"}})
+
+    def test_monitor_stops_quickly_and_restarts_cleanly(self):
+        s = FakeSock(["1.1.1.1", "2.2.2.2"])
+        t = make_tracer(s)
+        hops = tc.trace_path(t, on_hop=lambda h: None, probes=1)
+        for _ in range(5):                                      # 빠르게 시작/중지 반복
+            ev = threading.Event(); got = []
+            th = threading.Thread(target=tc.monitor, args=(t, hops, lambda ttl, r: got.append(ttl), ev),
+                                  kwargs={"interval": 0.01})
+            th.start(); ev.set(); th.join(timeout=2)
+            self.assertFalse(th.is_alive())
+
+
 class StatsTests(unittest.TestCase):
     def test_stats(self):
         s = tc.HopStats()

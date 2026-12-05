@@ -103,6 +103,8 @@ class App(tk.Tk):
         self.q: "queue.Queue" = queue.Queue()
         self.stop_ev = threading.Event()
         self.mon_ev = threading.Event()
+        self.mon_thread: Optional[threading.Thread] = None
+        self.mon_id = 0
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.tracer: Optional[tc.Tracer] = None
         self.hops: List[tc.HopResult] = []
@@ -228,6 +230,17 @@ class App(tk.Tk):
         host = self.host_var.get().strip()
         if not host:
             return
+        # 입력값은 running 켜기 전에 먼저 읽음 (칸에 글자가 들어있으면 여기서 에러가 나는데,
+        # running 을 먼저 켜두면 Go 버튼이 안 풀려서 앱이 멈춘 것처럼 됨)
+        try:
+            probes = tc.clamp_probes(self.probes_var.get())
+            timeout = tc.clamp_timeout(self.timeout_var.get())
+            rcv = bool(self.rcv_var.get())
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("입력 확인", f"프로브 수는 1~{tc.MAX_PROBES}, 타임아웃은 "
+                                   f"{tc.MIN_TIMEOUT}~{tc.MAX_TIMEOUT:g}초 사이의 숫자로 입력하세요.")
+            return
+        self.probes_var.set(probes); self.timeout_var.set(timeout)      # 범위 밖이면 고친 값으로 칸도 바꿈
         self._stop_monitor()
         if self.tracer:
             self.tracer.close(); self.tracer = None
@@ -239,8 +252,7 @@ class App(tk.Tk):
         self.status.set(f"{host} 로 TTL 1 부터 패킷을 보내는 중…")
         if self.geo_var.get():
             self.pool.submit(lambda: self.q.put(("myloc", geo.my_location())))
-        threading.Thread(target=self._worker, args=(host, self.probes_var.get(), float(self.timeout_var.get()), self.rcv_var.get()),
-                         daemon=True).start()
+        threading.Thread(target=self._worker, args=(host, probes, timeout, rcv), daemon=True).start()
 
     def _worker(self, host, probes, timeout, rcvall=False):
         try:
@@ -271,15 +283,29 @@ class App(tk.Tk):
             self._stop_monitor(); return
         if self.running or not self.tracer or not self.hops:
             messagebox.showinfo("연속 측정", "경로 추적이 끝난 뒤에 시작할 수 있습니다."); return
-        self.monitoring = True; self.mon_ev.clear()
+        if self.mon_thread and self.mon_thread.is_alive():
+            # 방금 멈춘 스레드가 마지막 패킷을 기다리는 중. 겹치지 않게 잠깐 기다렸다가 다시 누르게 함
+            self.mon_info.configure(text="이전 측정을 정리하는 중입니다. 잠시 후 다시 눌러주세요.")
+            return
+        self.monitoring = True
+        self.mon_id += 1; my_id = self.mon_id               # 이번 측정 번호 (늦게 도착한 이전 결과는 버리려고)
+        self.mon_ev = threading.Event()                     # 측정마다 새로 만듦. 예전 스레드의 멈춤 신호와 섞이지 않음
+        ev = self.mon_ev
         self.btn_mon.configure(text="■ 연속 측정 중지")
         self.mon_info.configure(text="측정 중… 막대는 최근 RTT, 빨간 점은 무응답")
         tr, hops = self.tracer, list(self.hops)
-        threading.Thread(target=lambda: tc.monitor(tr, hops, lambda ttl, r: self.q.put(("sample", (ttl, r))),
-                                                   self.mon_ev, interval=1.0), daemon=True).start()
+
+        def run():
+            try:
+                tc.monitor(tr, hops, lambda ttl, r: self.q.put(("sample", (my_id, ttl, r))), ev, interval=1.0)
+            except OSError:         # 추적을 다시 시작해서 소켓이 닫힌 경우
+                pass
+        self.mon_thread = threading.Thread(target=run, daemon=True)
+        self.mon_thread.start()
 
     def _stop_monitor(self):
         self.mon_ev.set(); self.monitoring = False
+        self.mon_id += 1                                    # 이미 큐에 들어간 이전 결과는 무시됨
         self.btn_mon.configure(text="▶ 연속 측정 시작")
 
     # 스레드에서 온 결과 처리
@@ -305,7 +331,9 @@ class App(tk.Tk):
                     if v: self.my_loc = v
                     dirty = True
                 elif kind == "sample":
-                    ttl, r = v
+                    mid, ttl, r = v
+                    if mid != self.mon_id or not self.monitoring:
+                        continue                    # 멈춘 뒤에 늦게 도착한 결과는 버림
                     for h in self.hops:
                         if h.ttl == ttl:
                             h.stats.add(r.rtt)
@@ -348,8 +376,14 @@ class App(tk.Tk):
         self.running = False
         self.btn_go.state(["!disabled"]); self.btn_stop.state(["disabled"])
         done = self.hops and self.hops[-1].reached
-        self.status.set(f"완료: {len(self.hops)} hop, 목적지 {'도착' if done else '미도착(응답 없음)'}"
-                        if self.hops else "중지됨")
+        blocked = self.hops and self.hops[-1].blocked
+        if not self.hops:
+            self.status.set("중지됨")
+        elif blocked:
+            self.status.set(f"완료: {len(self.hops)} hop 에서 중간 라우터가 '도달 불가(Destination Unreachable)'로 응답해 "
+                            f"추적을 멈춤 (목적지 미도착)")
+        else:
+            self.status.set(f"완료: {len(self.hops)} hop, 목적지 {'도착' if done else '미도착(응답 없음)'}")
         self.cur_ttl = 0
 
     # 표
